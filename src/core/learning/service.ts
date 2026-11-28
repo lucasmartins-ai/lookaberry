@@ -95,44 +95,88 @@ export function wilsonUpperBound(successes: number, trials: number, z = 1.645): 
   return Math.min(1, (centre + margin) / denom);
 }
 
+function findLatestSendInWindow(
+  indices: number[] | undefined,
+  sendTimes: number[],
+  outcomeTime: number,
+  minTime: number,
+): number {
+  if (!indices || indices.length === 0) return -1;
+  let lo = 0;
+  let hi = indices.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const t = sendTimes[indices[mid]!]!;
+    if (t < outcomeTime) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (best === -1) return -1;
+  const idx = indices[best]!;
+  return sendTimes[idx]! >= minTime ? idx : -1;
+}
+
 /**
  * Pure: events in, insights out. `channel` limits which sends are aggregated; attribution
  * still sees every send, so a WhatsApp follow-up keeps the credit over an earlier email.
  */
 export function computeInsights(events: LearningEvent[], by: Dimension = 'segment', minSent = 30, channel?: string): Insights {
   const sorted = [...events].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
-  const sends = sorted.filter(e => e.eventType === 'SENT');
-  const outcomes: Record<string, { replied: boolean; positive: boolean; negative: boolean; bounced: boolean; meeting: boolean }> = {};
+  const sends: LearningEvent[] = [];
+  const sendTimes: number[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const e = sorted[i]!;
+    if (e.eventType === 'SENT') {
+      sends.push(e);
+      sendTimes.push(e.occurredAt.getTime());
+    }
+  }
+  const outcomes: Record<number, { replied: boolean; positive: boolean; negative: boolean; bounced: boolean; meeting: boolean }> = {};
   const inbound = new Map<string, { channel: string; replies: number; positive: number; meetings: number; paid: number }>();
   const windowMs = ATTRIBUTION_DAYS * 86_400_000;
 
   // Last-touch lookup per person (hash and lead id both identify a person).
   const sendsByPerson = new Map<string, number[]>();
-  sends.forEach((s, i) => {
-    for (const id of [s.personHash && `h:${s.personHash}`, s.externalLeadId && `l:${s.externalLeadId}`]) {
-      if (id) sendsByPerson.set(id, [...(sendsByPerson.get(id) ?? []), i]);
+  const pushSend = (key: string, idx: number) => {
+    let list = sendsByPerson.get(key);
+    if (!list) {
+      list = [];
+      sendsByPerson.set(key, list);
     }
-  });
+    list.push(idx);
+  };
+  for (let i = 0; i < sends.length; i++) {
+    const s = sends[i]!;
+    if (s.personHash) pushSend(`h:${s.personHash}`, i);
+    if (s.externalLeadId) pushSend(`l:${s.externalLeadId}`, i);
+  }
 
-  for (const o of sorted) {
+  for (let i = 0; i < sorted.length; i++) {
+    const o = sorted[i]!;
     if (o.eventType === 'SENT' || (o.eventType === 'OPT_OUT' && !o.personHash && !o.externalLeadId)) continue;
-    const candidates = [o.personHash && `h:${o.personHash}`, o.externalLeadId && `l:${o.externalLeadId}`]
-      .flatMap(id => (id ? sendsByPerson.get(id) ?? [] : []))
-      .filter(i => {
-        const t = sends[i]!.occurredAt.getTime();
-        return t < o.occurredAt.getTime() && t >= o.occurredAt.getTime() - windowMs;
-      });
-    if (candidates.length === 0) {
+    const outcomeTime = o.occurredAt.getTime();
+    const minTime = outcomeTime - windowMs;
+    const hLast = o.personHash ? findLatestSendInWindow(sendsByPerson.get(`h:${o.personHash}`), sendTimes, outcomeTime, minTime) : -1;
+    const lLast = o.externalLeadId ? findLatestSendInWindow(sendsByPerson.get(`l:${o.externalLeadId}`), sendTimes, outcomeTime, minTime) : -1;
+    const last = hLast > lLast ? hLast : lLast;
+
+    if (last === -1) {
       if (o.eventType === 'OPT_OUT' || o.eventType === 'BOUNCED') continue;
-      const row = inbound.get(o.channel) ?? { channel: o.channel, replies: 0, positive: 0, meetings: 0, paid: 0 };
+      let row = inbound.get(o.channel);
+      if (!row) {
+        row = { channel: o.channel, replies: 0, positive: 0, meetings: 0, paid: 0 };
+        inbound.set(o.channel, row);
+      }
       if (isHumanReply(o)) row.replies++;
       if (isPositive(o)) row.positive++;
       if (o.eventType === 'MEETING' || o.intent === 'MEETING') row.meetings++;
       if (o.eventType === 'PAID') row.paid++;
-      inbound.set(o.channel, row);
       continue;
     }
-    const last = Math.max(...candidates);
     const flags = (outcomes[last] ??= { replied: false, positive: false, negative: false, bounced: false, meeting: false });
     if (isHumanReply(o)) flags.replied = true;
     if (isPositive(o)) flags.positive = true;
@@ -253,12 +297,22 @@ export function blockedWeekdays(events: LearningEvent[], channel: string, allowe
   return allowedDays.length - blocked.length >= 3 ? blocked : [];
 }
 
-let scheduleCache: { at: number; events: LearningEvent[] } | null = null;
+let scheduleCache: { at: number; events: LearningEvent[]; computed: Map<string, number[]> } | null = null;
 
-/** blockedWeekdays over live events, cached 1h. */
+/** blockedWeekdays over live events, cached 1h (including computed results per channel/allowedDays). */
 export async function getBlockedWeekdays(channel: string, allowedDays: number[]): Promise<number[]> {
   if (!scheduleCache || Date.now() - scheduleCache.at > PRIORS_TTL_MS) {
-    scheduleCache = { at: Date.now(), events: await loadLearningEvents() };
+    scheduleCache = { at: Date.now(), events: await loadLearningEvents(), computed: new Map() };
   }
-  return blockedWeekdays(scheduleCache.events, channel, allowedDays);
+  const cacheKey = `${channel}:${allowedDays.join(',')}`;
+  let cached = scheduleCache.computed.get(cacheKey);
+  if (!cached) {
+    cached = blockedWeekdays(scheduleCache.events, channel, allowedDays);
+    scheduleCache.computed.set(cacheKey, cached);
+  }
+  return cached;
+}
+
+export function _resetScheduleCache(): void {
+  scheduleCache = null;
 }

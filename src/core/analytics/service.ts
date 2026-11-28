@@ -112,7 +112,9 @@ const prismaRepository: AnalyticsRepository = {
 
       if (input.interaction_type === 'REPLY') {
         const sequences = await tx.outreachSequence.findMany({ where: { campaignId: input.campaign_id, status: 'ACTIVE', leads: { some: { id: input.lead_id } } }, select: { id: true } });
-        for (const sequence of sequences) await tx.outreachSequence.update({ where: { id: sequence.id }, data: { status: 'PAUSED', pausedUntil: null } });
+        if (sequences.length > 0) {
+          await tx.outreachSequence.updateMany({ where: { id: { in: sequences.map(s => s.id) } }, data: { status: 'PAUSED', pausedUntil: null } });
+        }
         const status = sentiment.intent === 'UNSUBSCRIBE' ? 'UNSUBSCRIBED'
           : sentiment.sentiment === 'POSITIVE' ? 'REPLIED_POSITIVE'
           : sentiment.sentiment === 'NEGATIVE' ? 'REPLIED_NEGATIVE'
@@ -132,8 +134,10 @@ const prismaRepository: AnalyticsRepository = {
   },
 
   async getMetrics(input) {
-    const rows = await prisma.campaignMetric.findMany({ where: { campaignId: input.campaign_id, ...(input.period_start || input.period_end ? { metricDate: { gte: input.period_start, lte: input.period_end } } : {}) }, orderBy: { metricDate: 'asc' } });
-    const sentCount = await prisma.outreachMessage.count({ where: { campaignId: input.campaign_id, sentAt: { not: null, gte: input.period_start, lte: input.period_end } } });
+    const [rows, sentCount] = await Promise.all([
+      prisma.campaignMetric.findMany({ where: { campaignId: input.campaign_id, ...(input.period_start || input.period_end ? { metricDate: { gte: input.period_start, lte: input.period_end } } : {}) }, orderBy: { metricDate: 'asc' } }),
+      prisma.outreachMessage.count({ where: { campaignId: input.campaign_id, sentAt: { not: null, gte: input.period_start, lte: input.period_end } } }),
+    ]);
     const totals = rows.reduce((result, row) => ({ sent: result.sent + row.sentCount, opens: result.opens + row.openCount, clicks: result.clicks + row.clickCount, replies: result.replies + row.replyCount, bounces: result.bounces + row.bounceCount, positive_replies: result.positive_replies + row.positiveReplies, negative_replies: result.negative_replies + row.negativeReplies }), { sent: sentCount, opens: 0, clicks: 0, replies: 0, bounces: 0, positive_replies: 0, negative_replies: 0 });
     totals.sent = Math.max(totals.sent, sentCount);
     return { campaign_id: input.campaign_id, period_start: input.period_start?.toISOString() ?? null, period_end: input.period_end?.toISOString() ?? null, ...totals, open_rate: totals.sent ? totals.opens / totals.sent : 0, click_rate: totals.sent ? totals.clicks / totals.sent : 0, reply_rate: totals.sent ? totals.replies / totals.sent : 0, bounce_rate: totals.sent ? totals.bounces / totals.sent : 0 };

@@ -236,43 +236,77 @@ export class IntentService {
       : prisma.companyEvidence.create({ data });
   }
 
-  private async persistNormalizedSignal(signal: NormalizedSignal) {
+  private upsertSourceCached(
+    signal: NormalizedSignal,
+    sourceCache?: Map<string, Promise<Awaited<ReturnType<IntentService['upsertSource']>>>>,
+  ) {
+    if (!sourceCache) return this.upsertSource(signal);
+    const cacheKey = `${signal.source}:${sourceExternalId(signal)}`;
+    let pending = sourceCache.get(cacheKey);
+    if (!pending) {
+      pending = this.upsertSource(signal);
+      sourceCache.set(cacheKey, pending);
+    }
+    return pending;
+  }
+
+  private async persistNormalizedSignal(
+    signal: NormalizedSignal,
+    batchState?: {
+      sourceCache: Map<string, Promise<Awaited<ReturnType<IntentService['upsertSource']>>>>;
+      embeddedCompanies: Set<string>;
+    },
+  ) {
     const domain = normalizeDomain(signal.companyDomain);
-    const company = await prisma.company.upsert({
-      where: { domain },
-      create: {
-        domain,
-        name: signal.companyName,
-        industry: signal.companyIndustry,
-        description: signal.companyDescription,
-        techStack: signal.companyTechStack ?? [],
-      },
-      update: {
-        name: signal.companyName,
-        industry: signal.companyIndustry,
-        description: signal.companyDescription,
-        ...(signal.companyTechStack ? { techStack: signal.companyTechStack } : {}),
-      },
-    });
+    const [company, source] = await Promise.all([
+      prisma.company.upsert({
+        where: { domain },
+        create: {
+          domain,
+          name: signal.companyName,
+          industry: signal.companyIndustry,
+          description: signal.companyDescription,
+          techStack: signal.companyTechStack ?? [],
+        },
+        update: {
+          name: signal.companyName,
+          industry: signal.companyIndustry,
+          description: signal.companyDescription,
+          ...(signal.companyTechStack ? { techStack: signal.companyTechStack } : {}),
+        },
+      }),
+      this.upsertSourceCached(signal, batchState?.sourceCache),
+    ]);
 
     // Same embedding backend as the ICP side, so cosine similarity means something. The model label
     // keeps hash fallbacks out of ICP-fit comparisons (see DecisionService.fetchIcpFit).
-    const companyText = [company.name, company.industry, company.description, company.techStack.join(', ')].filter(Boolean).join(' ');
-    const { embedding, model } = await generateEmbeddingWithModel(companyText);
-    await setCompanyEmbeddingIfMissing(company.id, embedding, model);
+    // Deduplicate per company within a batch and run concurrently with evidence + signal lookup.
+    const shouldEmbed = !batchState || !batchState.embeddedCompanies.has(company.id);
+    if (shouldEmbed && batchState) batchState.embeddedCompanies.add(company.id);
 
-    const source = await this.upsertSource(signal);
-    const evidence = await this.upsertCompanyEvidence(company.id, source.id, signal);
-    const existing = await prisma.intentSignal.findFirst({
-      where: {
-        companyId: company.id,
-        OR: [
-          { deduplicationKey: signal.deduplicationKey },
-          { providerId: signal.providerId, source: signal.source, title: signal.title },
-        ],
-      },
-      orderBy: { observedAt: 'desc' },
-    });
+    const embedPromise = shouldEmbed
+      ? (async () => {
+          const companyText = [company.name, company.industry, company.description, company.techStack.join(', ')].filter(Boolean).join(' ');
+          const { embedding, model } = await generateEmbeddingWithModel(companyText);
+          await setCompanyEmbeddingIfMissing(company.id, embedding, model);
+        })()
+      : Promise.resolve();
+
+    const [, evidence, existing] = await Promise.all([
+      embedPromise,
+      this.upsertCompanyEvidence(company.id, source.id, signal),
+      prisma.intentSignal.findFirst({
+        where: {
+          companyId: company.id,
+          OR: [
+            { deduplicationKey: signal.deduplicationKey },
+            { providerId: signal.providerId, source: signal.source, title: signal.title },
+          ],
+        },
+        orderBy: { observedAt: 'desc' },
+      }),
+    ]);
+
     const data = {
       companyId: company.id,
       providerId: signal.providerId,
@@ -306,9 +340,44 @@ export class IntentService {
   }
 
   private async persistNormalizedSignals(signals: NormalizedSignal[]) {
-    const persisted = [];
-    for (const signal of signals) persisted.push(await this.persistNormalizedSignal(signal));
-    return persisted;
+    if (signals.length === 0) return [];
+    if (signals.length === 1) return [await this.persistNormalizedSignal(signals[0]!)];
+
+    // Partition by normalized company domain so signals for the same company serialize safely
+    // (avoiding duplicate-upsert races) while distinct companies run with bounded concurrency.
+    const batchState = {
+      sourceCache: new Map<string, Promise<Awaited<ReturnType<IntentService['upsertSource']>>>>(),
+      embeddedCompanies: new Set<string>(),
+    };
+    const byDomain = new Map<string, Array<{ index: number; signal: NormalizedSignal }>>();
+    for (let i = 0; i < signals.length; i++) {
+      const signal = signals[i]!;
+      const domain = normalizeDomain(signal.companyDomain);
+      let bucket = byDomain.get(domain);
+      if (!bucket) {
+        bucket = [];
+        byDomain.set(domain, bucket);
+      }
+      bucket.push({ index: i, signal });
+    }
+
+    const results = new Array<Awaited<ReturnType<IntentService['persistNormalizedSignal']>>>(signals.length);
+    const domainGroups = [...byDomain.values()];
+    const concurrency = Math.min(6, domainGroups.length);
+    let nextGroup = 0;
+
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextGroup < domainGroups.length) {
+          const group = domainGroups[nextGroup++]!;
+          for (const item of group) {
+            results[item.index] = await this.persistNormalizedSignal(item.signal, batchState);
+          }
+        }
+      }),
+    );
+
+    return results;
   }
 
   async ingestSignals(signals: IntentSignalInput[]) {

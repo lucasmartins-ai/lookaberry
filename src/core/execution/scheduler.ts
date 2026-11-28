@@ -84,38 +84,47 @@ export class SequenceScheduler {
     let enqueued = 0;
 
     const memLock = getMemoryLock();
+    const concurrency = Math.min(8, sequences.length);
+    let nextIdx = 0;
 
-    for (const seq of sequences) {
-      // S14: Per-sequence lock prevents scheduler→dispatcher race
-      const seqLockKey = `seq:${seq.id}`;
-      if (!memLock.tryAcquire(seqLockKey, 'scheduler')) {
-        // Dispatcher is already working on this sequence — skip enqueue
-        continue;
-      }
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIdx < sequences.length) {
+          const seq = sequences[nextIdx++]!;
+          // S14: Per-sequence lock prevents scheduler→dispatcher race
+          const seqLockKey = `seq:${seq.id}`;
+          if (!memLock.tryAcquire(seqLockKey, 'scheduler')) {
+            // Dispatcher is already working on this sequence — skip enqueue
+            continue;
+          }
 
-      // Deterministic job ID prevents duplicate dispatch jobs when a Redis blip
-      // causes a previous add to be retried on the next tick.
-      const jobId = `dispatch-${seq.id}`;
-      const result = await enqueueIdempotent(
-        outreachQueue,
-        'dispatch',
-        { sequenceId: seq.id },
-        jobId,
-      );
+          try {
+            // Deterministic job ID prevents duplicate dispatch jobs when a Redis blip
+            // causes a previous add to be retried on the next tick.
+            const jobId = `dispatch-${seq.id}`;
+            const result = await enqueueIdempotent(
+              outreachQueue,
+              'dispatch',
+              { sequenceId: seq.id },
+              jobId,
+            );
 
-      if (result.enqueued) {
-        enqueued++;
-      } else if (result.error) {
-        // Redis unreachable — do NOT advance nextRunAt; the sequence stays due
-        // and is retried on the next tick. This avoids silent job loss.
-        console.warn(
-          `[SequenceScheduler] Could not enqueue sequence ${seq.id}: ${result.error}`,
-        );
-      }
-
-      // Release lock after enqueue so the dispatcher can pick it up
-      memLock.release(seqLockKey);
-    }
+            if (result.enqueued) {
+              enqueued++;
+            } else if (result.error) {
+              // Redis unreachable — do NOT advance nextRunAt; the sequence stays due
+              // and is retried on the next tick. This avoids silent job loss.
+              console.warn(
+                `[SequenceScheduler] Could not enqueue sequence ${seq.id}: ${result.error}`,
+              );
+            }
+          } finally {
+            // Always release lock after enqueue so the dispatcher can pick it up
+            memLock.release(seqLockKey);
+          }
+        }
+      }),
+    );
 
     return enqueued;
   }

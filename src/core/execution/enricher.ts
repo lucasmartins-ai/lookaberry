@@ -47,11 +47,42 @@ const DEFAULT_CONFIG: EnricherConfig = {
 // ─── Email validation ───
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/i;
+const MX_CACHE_TTL_MS = 5 * 60_000;
+const MX_CACHE_MAX_SIZE = 1_000;
+
+interface MxCacheEntry {
+  status: 'VALID' | 'INVALID';
+  expiresAt: number;
+}
+
+const mxCache = new Map<string, MxCacheEntry>();
+
+export function _clearMxCache(): void {
+  mxCache.clear();
+}
+
+function getCachedMx(domain: string, now: number): 'VALID' | 'INVALID' | undefined {
+  const hit = mxCache.get(domain);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= now) {
+    mxCache.delete(domain);
+    return undefined;
+  }
+  return hit.status;
+}
+
+function setCachedMx(domain: string, status: 'VALID' | 'INVALID', now: number): void {
+  if (mxCache.size >= MX_CACHE_MAX_SIZE && !mxCache.has(domain)) {
+    const oldestKey = mxCache.keys().next().value;
+    if (oldestKey !== undefined) mxCache.delete(oldestKey);
+  }
+  mxCache.set(domain, { status, expiresAt: now + MX_CACHE_TTL_MS });
+}
 
 /**
  * Basic email validation:
  * 1. Regex format check
- * 2. DNS MX record lookup for the domain
+ * 2. Bounded-TTL cached DNS MX record lookup with real timeout enforcement
  *
  * Returns 'VALID', 'INVALID', or null if unverified.
  */
@@ -63,23 +94,32 @@ async function validateEmail(
 
   if (!EMAIL_REGEX.test(email)) return 'INVALID';
 
-  const domain = email.split('@')[1];
+  const domain = email.split('@')[1]?.toLowerCase();
   if (!domain) return 'INVALID';
 
-  // DNS MX lookup with timeout
+  const now = Date.now();
+  const cached = getCachedMx(domain, now);
+  if (cached) return cached;
+
+  // DNS MX lookup with enforced timeout and guaranteed timer cleanup
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), config.mxLookupTimeoutMs);
+    const addresses = await Promise.race([
+      dns.resolveMx(domain),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('MX lookup timed out')), config.mxLookupTimeoutMs);
+        timeout.unref?.();
+      }),
+    ]);
 
-    const addresses = await dns.resolveMx(domain);
-    clearTimeout(timeout);
-
-    if (addresses.length === 0) return 'INVALID';
-
-    return 'VALID';
+    const status: 'VALID' | 'INVALID' = addresses.length === 0 ? 'INVALID' : 'VALID';
+    setCachedMx(domain, status, Date.now());
+    return status;
   } catch {
     // DNS failure (no MX records, timeout, etc.) — don't block, just leave unverified
     return null;
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
   }
 }
 
@@ -157,36 +197,50 @@ export async function enrichLeadBeforeSend(
     );
   }
 
-  // Email validation (only for email channel)
-  if (channel === 'email' && lead.email && lead.emailStatus !== 'VALID' && lead.emailStatus !== 'INVALID') {
-    const status = await validateEmail(lead.email, config);
-    if (status) result.emailValidation = status;
-  }
-
-  // Phone validation (only for WhatsApp channel)
+  // Phone validation (sync, only for WhatsApp channel)
   if (channel === 'whatsapp' && lead.phone && lead.phoneStatus !== 'VALID' && lead.phoneStatus !== 'INVALID') {
     const status = validatePhone(lead.phone);
     if (status) result.phoneValidation = status;
   }
 
-  // Skip if contact is invalid for the target channel
+  // Fast-path sync rejections before doing any async DNS or DB I/O
+  const needsEmailCheck =
+    channel === 'email' &&
+    Boolean(lead.email) &&
+    lead.emailStatus !== 'VALID' &&
+    lead.emailStatus !== 'INVALID';
+
+  if (needsEmailCheck && !EMAIL_REGEX.test(lead.email!)) {
+    result.emailValidation = 'INVALID';
+  }
+
   if (channel === 'email' && (result.emailValidation === 'INVALID' || lead.emailStatus === 'INVALID')) {
     result.skipped = true;
     result.skipReason = 'SKIPPED_INVALID_CONTACT: email invalid';
+    return result;
   }
 
   if (channel === 'whatsapp' && (result.phoneValidation === 'INVALID' || lead.phoneStatus === 'INVALID')) {
     result.skipped = true;
     result.skipReason = 'SKIPPED_INVALID_CONTACT: phone invalid';
+    return result;
   }
 
-  // Duplicate detection (best-effort)
-  if (!result.skipped && deps.prisma) {
-    const isDuplicate = await isDuplicateSend(lead.id, channel, deps.prisma);
-    if (isDuplicate) {
-      result.skipped = true;
-      result.skipReason = 'SKIPPED_DUPLICATE: already sent to this lead on this channel';
-    }
+  // Run async MX lookup and DB duplicate check concurrently when both apply
+  const [emailStatus, isDuplicate] = await Promise.all([
+    needsEmailCheck ? validateEmail(lead.email, config) : Promise.resolve(null),
+    deps.prisma ? isDuplicateSend(lead.id, channel, deps.prisma) : Promise.resolve(false),
+  ]);
+
+  if (emailStatus) result.emailValidation = emailStatus;
+
+  // Preserve precedence: invalid contact reason wins over duplicate
+  if (channel === 'email' && result.emailValidation === 'INVALID') {
+    result.skipped = true;
+    result.skipReason = 'SKIPPED_INVALID_CONTACT: email invalid';
+  } else if (isDuplicate) {
+    result.skipped = true;
+    result.skipReason = 'SKIPPED_DUPLICATE: already sent to this lead on this channel';
   }
 
   return result;

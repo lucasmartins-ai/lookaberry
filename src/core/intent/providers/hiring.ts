@@ -59,8 +59,7 @@ function buildRawSignal(input: SignalCollectionInput, posting: JobPostingInput, 
   };
 }
 
-function parseJobPostingJsonLd(input: SignalCollectionInput, html: string, fallbackUrl?: string): RawSignal[] {
-  const $ = cheerio.load(html);
+function parseJobPostingJsonLd(input: SignalCollectionInput, $: cheerio.CheerioAPI, fallbackUrl?: string): RawSignal[] {
   const postings: RawSignal[] = [];
   $('script[type="application/ld+json"]').each((_, element) => {
     try {
@@ -86,7 +85,7 @@ function parseJobPostingJsonLd(input: SignalCollectionInput, html: string, fallb
 
 function parseHiringHtml(input: SignalCollectionInput, html: string, fallbackUrl?: string): RawSignal[] {
   const $ = cheerio.load(html);
-  const postings = parseJobPostingJsonLd(input, html, fallbackUrl);
+  const postings = parseJobPostingJsonLd(input, $, fallbackUrl);
   const selectors = [
     '[data-job-title]',
     '[data-job-name]',

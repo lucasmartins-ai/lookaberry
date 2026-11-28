@@ -256,30 +256,6 @@ export async function processReply(
 }> {
   const sentiment = classifySentiment(params.replyContent);
 
-  // Create LeadInteractionFeedback
-  const feedback = await db.leadInteractionFeedback.create({
-    data: {
-      campaignId: params.campaignId,
-      leadId: params.leadId,
-      messageId: params.messageId,
-      interactionType: 'REPLY',
-      sentiment: sentiment.sentiment,
-      confidence: sentiment.confidence,
-      content: params.replyContent,
-      provider: 'linkedin',
-    },
-  });
-
-  // Update OutreachMessage status
-  await db.outreachMessage.update({
-    where: { id: params.messageId },
-    data: {
-      status: 'REPLIED',
-      repliedAt: new Date(),
-      replySentiment: sentiment.sentiment,
-    },
-  });
-
   // Update Lead status based on sentiment
   let leadStatus: string;
   if (sentiment.sentiment === 'POSITIVE') {
@@ -291,74 +267,97 @@ export async function processReply(
     leadStatus = 'ENGAGED';
   }
 
-  await db.lead.update({
-    where: { id: params.leadId },
-    data: { status: leadStatus as any },
-  });
-
-  // Pause active sequences for this lead (positive: stop spam; negative: respect unsubscribe)
-  if (sentiment.sentiment === 'POSITIVE' || sentiment.sentiment === 'NEGATIVE') {
-    const sequences = await db.outreachSequence.findMany({
-      where: {
-        campaignId: params.campaignId,
-        status: 'ACTIVE',
-        leads: { some: { id: params.leadId } },
-      },
-      select: { id: true },
-    });
-
-    for (const seq of sequences) {
-      await db.outreachSequence.update({
-        where: { id: seq.id },
-        data: { status: 'PAUSED', pausedUntil: null },
-      });
-    }
-  }
-
-  // Adjust intent signal weights
-  const message = await db.outreachMessage.findUnique({
-    where: { id: params.messageId },
-    select: { signalId: true },
-  });
-
-  if (message?.signalId) {
-    const signal = await db.intentSignal.findUnique({
-      where: { id: message.signalId },
-      select: { intentWeight: true },
-    });
-    if (signal) {
-      const newWeight = applySignalFeedback(Number(signal.intentWeight), sentiment.sentiment);
-      await db.intentSignal.update({
-        where: { id: message.signalId },
-        data: { intentWeight: newWeight },
-      });
-    }
-  }
-
-  // Update CampaignMetric
   const date = new Date();
   date.setUTCHours(0, 0, 0, 0);
 
-  await db.campaignMetric.upsert({
-    where: {
-      campaignId_metricDate: {
+  const shouldPauseSequences = sentiment.sentiment === 'POSITIVE' || sentiment.sentiment === 'NEGATIVE';
+
+  // Run independent writes and lookups in parallel
+  const [feedback, , , sequences, message] = await Promise.all([
+    db.leadInteractionFeedback.create({
+      data: {
+        campaignId: params.campaignId,
+        leadId: params.leadId,
+        messageId: params.messageId,
+        interactionType: 'REPLY',
+        sentiment: sentiment.sentiment,
+        confidence: sentiment.confidence,
+        content: params.replyContent,
+        provider: 'linkedin',
+      },
+    }),
+    db.outreachMessage.update({
+      where: { id: params.messageId },
+      data: {
+        status: 'REPLIED',
+        repliedAt: new Date(),
+        replySentiment: sentiment.sentiment,
+      },
+    }),
+    db.lead.update({
+      where: { id: params.leadId },
+      data: { status: leadStatus as any },
+    }),
+    shouldPauseSequences
+      ? db.outreachSequence.findMany({
+          where: {
+            campaignId: params.campaignId,
+            status: 'ACTIVE',
+            leads: { some: { id: params.leadId } },
+          },
+          select: { id: true },
+        })
+      : Promise.resolve([] as Array<{ id: string }>),
+    db.outreachMessage.findUnique({
+      where: { id: params.messageId },
+      select: { signalId: true },
+    }),
+    db.campaignMetric.upsert({
+      where: {
+        campaignId_metricDate: {
+          campaignId: params.campaignId,
+          metricDate: date,
+        },
+      },
+      create: {
         campaignId: params.campaignId,
         metricDate: date,
+        replyCount: 1,
+        positiveReplies: sentiment.sentiment === 'POSITIVE' ? 1 : 0,
+        negativeReplies: sentiment.sentiment === 'NEGATIVE' ? 1 : 0,
       },
-    },
-    create: {
-      campaignId: params.campaignId,
-      metricDate: date,
-      replyCount: 1,
-      positiveReplies: sentiment.sentiment === 'POSITIVE' ? 1 : 0,
-      negativeReplies: sentiment.sentiment === 'NEGATIVE' ? 1 : 0,
-    },
-    update: {
-      replyCount: { increment: 1 },
-      positiveReplies: { increment: sentiment.sentiment === 'POSITIVE' ? 1 : 0 },
-      negativeReplies: { increment: sentiment.sentiment === 'NEGATIVE' ? 1 : 0 },
-    },
-  });
+      update: {
+        replyCount: { increment: 1 },
+        positiveReplies: { increment: sentiment.sentiment === 'POSITIVE' ? 1 : 0 },
+        negativeReplies: { increment: sentiment.sentiment === 'NEGATIVE' ? 1 : 0 },
+      },
+    }),
+  ]);
+
+  // Run follow-up dependent updates (pause sequences + adjust intent signal weight) concurrently
+  await Promise.all([
+    ...sequences.map(seq =>
+      db.outreachSequence.update({
+        where: { id: seq.id },
+        data: { status: 'PAUSED', pausedUntil: null },
+      }),
+    ),
+    message?.signalId
+      ? (async () => {
+          const signal = await db.intentSignal.findUnique({
+            where: { id: message.signalId! },
+            select: { intentWeight: true },
+          });
+          if (signal) {
+            const newWeight = applySignalFeedback(Number(signal.intentWeight), sentiment.sentiment);
+            await db.intentSignal.update({
+              where: { id: message.signalId! },
+              data: { intentWeight: newWeight },
+            });
+          }
+        })()
+      : Promise.resolve(),
+  ]);
 
   return {
     sentiment,

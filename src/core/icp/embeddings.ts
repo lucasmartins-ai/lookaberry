@@ -79,18 +79,29 @@ const CONCEPTS: Array<[string, RegExp]> = [
   ['team', /^(equipe|team)/],
 ];
 
+const DIACRITICS_RE = /[\u0300-\u036f]/g;
+const NON_ALNUM_RE = /[^a-z0-9]+/;
+const HAS_DIGIT_RE = /\d/;
+
 function concept(token: string): string {
   for (const [name, pattern] of CONCEPTS) if (pattern.test(token)) return name;
   return token;
 }
 
 function tokens(text: string): string[] {
-  return text
+  const parts = text
     .toLowerCase()
-    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .split(/[^a-z0-9]+/)
-    .filter(t => t.length >= 2 && !STOPWORDS.has(t) && !/\d/.test(t)) // numbers: phones, CEPs, street numbers
-    .map(concept);
+    .normalize('NFD')
+    .replace(DIACRITICS_RE, '')
+    .split(NON_ALNUM_RE);
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const t = parts[i]!;
+    if (t.length >= 2 && !STOPWORDS.has(t) && !HAS_DIGIT_RE.test(t)) {
+      out.push(concept(t));
+    }
+  }
+  return out;
 }
 
 function fnv1a(s: string): number {
@@ -106,21 +117,31 @@ function fnv1a(s: string): number {
 export function generateLexicalEmbedding(text: string, dimensions = EMBEDDING_DIMENSION): number[] {
   const words = tokens(text);
   const counts = new Map<string, number>();
-  words.forEach((w, i) => {
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
     counts.set(w, (counts.get(w) ?? 0) + 1);
     if (i > 0) {
       // order-insensitive bigram: "clínica odontológica" (pt) and "dental clinic" (en) share it
-      const pair = [words[i - 1]!, w].sort().join('_');
+      const prev = words[i - 1]!;
+      const pair = prev <= w ? `${prev}_${w}` : `${w}_${prev}`;
       counts.set(pair, (counts.get(pair) ?? 0) + 0.5);
     }
-  });
-  const vector = new Array(dimensions).fill(0);
+  }
+  const vector = new Array<number>(dimensions).fill(0);
   for (const [term, tf] of counts) {
     const h = fnv1a(term);
-    vector[h % dimensions] += (h & 0x80000000 ? -1 : 1) * (1 + Math.log(tf + 1));
+    vector[h % dimensions]! += (h & 0x80000000 ? -1 : 1) * (1 + Math.log(tf + 1));
   }
-  const norm = Math.hypot(...vector) || 1;
-  return vector.map(v => Number((v / norm).toFixed(6)));
+  let sumSq = 0;
+  for (let i = 0; i < dimensions; i++) {
+    const v = vector[i]!;
+    sumSq += v * v;
+  }
+  const norm = Math.sqrt(sumSq) || 1;
+  for (let i = 0; i < dimensions; i++) {
+    vector[i] = Number((vector[i]! / norm).toFixed(6));
+  }
+  return vector;
 }
 
 /** Fit any provider's vector into the vector(1536) column; zero-padding keeps cosine intact. */
@@ -151,6 +172,22 @@ export async function generateEmbedding(text: string): Promise<number[]> {
   return (await generateEmbeddingWithModel(text)).embedding;
 }
 
+let cachedOpenAiClient: { cacheKey: string; client: OpenAI } | null = null;
+
+function getOpenAiClient(provider: 'openai' | 'openai-compatible'): OpenAI {
+  const apiKey = provider === 'openai' ? (config.OPENAI_API_KEY || '') : (config.EMBEDDINGS_API_KEY || 'not-needed');
+  const baseURL = provider === 'openai' ? '' : (config.EMBEDDINGS_BASE_URL || '');
+  const cacheKey = `${provider}|${baseURL}|${apiKey}`;
+  if (cachedOpenAiClient && cachedOpenAiClient.cacheKey === cacheKey) {
+    return cachedOpenAiClient.client;
+  }
+  const client = provider === 'openai'
+    ? new OpenAI({ apiKey })
+    : new OpenAI({ apiKey, baseURL });
+  cachedOpenAiClient = { cacheKey, client };
+  return client;
+}
+
 /** Embed with the active provider; on any provider failure fall back to lexical (never to noise). */
 export async function generateEmbeddingWithModel(text: string): Promise<{ embedding: number[]; model: string }> {
   const sanitizedText = text.replace(/\s+/g, ' ').trim().slice(0, 8000);
@@ -158,9 +195,7 @@ export async function generateEmbeddingWithModel(text: string): Promise<{ embedd
 
   if (provider !== 'lexical') {
     try {
-      const client = provider === 'openai'
-        ? new OpenAI({ apiKey: config.OPENAI_API_KEY })
-        : new OpenAI({ apiKey: config.EMBEDDINGS_API_KEY || 'not-needed', baseURL: config.EMBEDDINGS_BASE_URL });
+      const client = getOpenAiClient(provider);
       const response = await client.embeddings.create({
         model: provider === 'openai' ? SEMANTIC_EMBEDDING_MODEL : (config.EMBEDDINGS_MODEL || 'default'),
         input: sanitizedText,
