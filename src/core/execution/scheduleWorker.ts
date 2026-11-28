@@ -18,6 +18,7 @@ export interface ScheduleWorkerDeps {
       findMany: (args: {
         where: Record<string, unknown>;
         select: Record<string, unknown>;
+        take?: number;
       }) => Promise<Array<{ id: string; leadId: string; campaignId: string }>>;
       updateMany: (args: {
         where: Record<string, unknown>;
@@ -95,7 +96,7 @@ export class ScheduleWorker {
 
     const now = new Date();
 
-    // Find scheduled messages whose time has come
+    // Find scheduled messages whose time has come (push batchSize limit to DB; slice as mock fallback)
     const messages = await this.deps.prisma.outreachMessage.findMany({
       where: {
         status: 'SCHEDULED',
@@ -106,48 +107,77 @@ export class ScheduleWorker {
         leadId: true,
         campaignId: true,
       },
+      take: this.batchSize,
     }).then(msgs => msgs.slice(0, this.batchSize));
 
     if (messages.length === 0) return 0;
 
-    let enqueued = 0;
-
-    // Group by sequence — find which sequences these messages belong to
-    const campaignIds = [...new Set(messages.map(m => m.campaignId))];
-
-    for (const campaignId of campaignIds) {
-      try {
-        // Find active sequences for this campaign that contain these leads
-        const sequences = await this.deps.prisma!.outreachSequence.findMany({
-          where: {
-            campaignId,
-            status: 'ACTIVE',
-            leads: {
-              some: {
-                id: { in: messages.filter(m => m.campaignId === campaignId).map(m => m.leadId) },
-              },
-            },
-          },
-          select: { id: true },
-        });
-
-        for (const seq of sequences) {
-          const result = await enqueueIdempotent(
-            outreachQueue,
-            'dispatch',
-            { sequenceId: seq.id },
-            `dispatch-${seq.id}`,
-          );
-          if (result.enqueued) {
-            enqueued++;
-          } else if (result.error) {
-            console.warn(`[ScheduleWorker] Could not enqueue sequence ${seq.id}: ${result.error}`);
-          }
-          // already enqueued (dedupe) → skip
-        }
-      } catch {
-        // Skip campaign if sequence lookup fails
+    // Group leadIds by campaign in a single O(M) pass (avoids O(C*M) repeated filtering)
+    const leadIdsByCampaign = new Map<string, string[]>();
+    for (const msg of messages) {
+      let bucket = leadIdsByCampaign.get(msg.campaignId);
+      if (!bucket) {
+        bucket = [];
+        leadIdsByCampaign.set(msg.campaignId, bucket);
       }
+      bucket.push(msg.leadId);
+    }
+
+    const campaignEntries = [...leadIdsByCampaign.entries()];
+    const sequenceIdSet = new Set<string>();
+    const lookupConcurrency = Math.min(5, campaignEntries.length);
+    let nextCampaign = 0;
+
+    await Promise.all(
+      Array.from({ length: lookupConcurrency }, async () => {
+        while (nextCampaign < campaignEntries.length) {
+          const [campaignId, leadIds] = campaignEntries[nextCampaign++]!;
+          try {
+            const sequences = await this.deps.prisma!.outreachSequence.findMany({
+              where: {
+                campaignId,
+                status: 'ACTIVE',
+                leads: {
+                  some: {
+                    id: { in: leadIds },
+                  },
+                },
+              },
+              select: { id: true },
+            });
+            for (const seq of sequences) sequenceIdSet.add(seq.id);
+          } catch {
+            // Skip campaign if sequence lookup fails
+          }
+        }
+      }),
+    );
+
+    let enqueued = 0;
+    const sequenceIds = [...sequenceIdSet];
+    if (sequenceIds.length > 0) {
+      const enqueueConcurrency = Math.min(8, sequenceIds.length);
+      let nextSeq = 0;
+
+      await Promise.all(
+        Array.from({ length: enqueueConcurrency }, async () => {
+          while (nextSeq < sequenceIds.length) {
+            const seqId = sequenceIds[nextSeq++]!;
+            const result = await enqueueIdempotent(
+              outreachQueue,
+              'dispatch',
+              { sequenceId: seqId },
+              `dispatch-${seqId}`,
+            );
+            if (result.enqueued) {
+              enqueued++;
+            } else if (result.error) {
+              console.warn(`[ScheduleWorker] Could not enqueue sequence ${seqId}: ${result.error}`);
+            }
+            // already enqueued (dedupe) → skip
+          }
+        }),
+      );
     }
 
     // Update message status from SCHEDULED to QUEUED for those re-enqueued

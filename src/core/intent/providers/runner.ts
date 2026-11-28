@@ -46,6 +46,65 @@ function aggregateStatus(
   return 'NOT_AVAILABLE';
 }
 
+const PROVIDER_INPUT_CONCURRENCY = 5;
+
+interface PerInputOutcome {
+  statuses: ProviderStatus[];
+  errors: string[];
+  signals: NormalizedSignal[];
+  rawSignalCount: number;
+  successfulRuns: number;
+  failedRuns: number;
+  unavailableRuns: number;
+}
+
+async function runProviderInput(
+  provider: SignalProvider,
+  input: SignalCollectionInput,
+  timeoutMs: number,
+): Promise<PerInputOutcome> {
+  const outcome: PerInputOutcome = {
+    statuses: [],
+    errors: [],
+    signals: [],
+    rawSignalCount: 0,
+    successfulRuns: 0,
+    failedRuns: 0,
+    unavailableRuns: 0,
+  };
+
+  const availability = provider.getAvailability(input);
+  outcome.statuses.push(availability.status);
+  if (!RUNNABLE_STATUSES.has(availability.status)) {
+    outcome.unavailableRuns += 1;
+    if (availability.reason) outcome.errors.push(availability.reason);
+    return outcome;
+  }
+
+  try {
+    const rawSignals = await withTimeout(provider.collect(input), timeoutMs);
+    outcome.successfulRuns += 1;
+    outcome.rawSignalCount += rawSignals.length;
+    for (const rawSignal of rawSignals) {
+      try {
+        outcome.signals.push(...provider.normalize({ ...rawSignal, cost: rawSignal.cost ?? provider.cost }));
+      } catch (error) {
+        outcome.failedRuns += 1;
+        outcome.statuses.push('FAILED');
+        outcome.errors.push(error instanceof Error ? error.message : 'Provider normalization failed');
+      }
+    }
+  } catch (error) {
+    const result = errorStatus(error);
+    if (result.status === 'FAILED' || result.status === 'TIMEOUT') outcome.failedRuns += 1;
+    else outcome.unavailableRuns += 1;
+    outcome.statuses.push(result.status);
+    outcome.errors.push(result.message);
+  }
+
+  return outcome;
+}
+
 export async function collectAndNormalizeProvider(
   provider: SignalProvider,
   inputs: SignalCollectionInput[],
@@ -59,33 +118,29 @@ export async function collectAndNormalizeProvider(
   let failedRuns = 0;
   let unavailableRuns = 0;
 
-  for (const input of inputs) {
-    const availability = provider.getAvailability(input);
-    statuses.push(availability.status);
-    if (!RUNNABLE_STATUSES.has(availability.status)) {
-      unavailableRuns += 1;
-      if (availability.reason) errors.push(availability.reason);
-      continue;
-    }
-    try {
-      const rawSignals = await withTimeout(provider.collect(input), timeoutMs);
-      successfulRuns += 1;
-      rawSignalCount += rawSignals.length;
-      for (const rawSignal of rawSignals) {
-        try {
-          signals.push(...provider.normalize({ ...rawSignal, cost: rawSignal.cost ?? provider.cost }));
-        } catch (error) {
-          failedRuns += 1;
-          statuses.push('FAILED');
-          errors.push(error instanceof Error ? error.message : 'Provider normalization failed');
+  if (inputs.length > 0) {
+    const outcomes = new Array<PerInputOutcome>(inputs.length);
+    const concurrency = Math.min(PROVIDER_INPUT_CONCURRENCY, inputs.length);
+    let nextIdx = 0;
+
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIdx < inputs.length) {
+          const idx = nextIdx++;
+          outcomes[idx] = await runProviderInput(provider, inputs[idx]!, timeoutMs);
         }
-      }
-    } catch (error) {
-      const result = errorStatus(error);
-      if (result.status === 'FAILED' || result.status === 'TIMEOUT') failedRuns += 1;
-      else unavailableRuns += 1;
-      statuses.push(result.status);
-      errors.push(result.message);
+      }),
+    );
+
+    // Fold in original input order for deterministic output
+    for (const outcome of outcomes) {
+      statuses.push(...outcome.statuses);
+      errors.push(...outcome.errors);
+      signals.push(...outcome.signals);
+      rawSignalCount += outcome.rawSignalCount;
+      successfulRuns += outcome.successfulRuns;
+      failedRuns += outcome.failedRuns;
+      unavailableRuns += outcome.unavailableRuns;
     }
   }
 

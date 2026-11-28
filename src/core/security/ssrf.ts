@@ -61,8 +61,20 @@ const guardedLookup: net.LookupFunction = (hostname, options, callback) => {
 };
 
 export const safeHttpOptions = {
-  httpAgent: new http.Agent({ lookup: guardedLookup }),
-  httpsAgent: new https.Agent({ lookup: guardedLookup }),
+  httpAgent: new http.Agent({
+    lookup: guardedLookup,
+    keepAlive: true,
+    maxSockets: 32,
+    maxFreeSockets: 8,
+    timeout: 30_000,
+  }),
+  httpsAgent: new https.Agent({
+    lookup: guardedLookup,
+    keepAlive: true,
+    maxSockets: 32,
+    maxFreeSockets: 8,
+    timeout: 30_000,
+  }),
   maxRedirects: 5,
   maxContentLength: 5 * 1024 * 1024,
   // IP-literal redirect targets skip DNS lookup, so check them here

@@ -232,6 +232,10 @@ async function processSequenceStep(
     let errors = 0;
     let skipped = 0;
 
+    // Precompute step lookup structures once per sequence rather than per lead
+    const stepIds = sequence.steps.map((s: any) => s.id);
+    const stepsById = new Map<string, any>(sequence.steps.map((s: any) => [s.id, s]));
+
     for (const lead of sequence.leads) {
       // ── S10: Determine which step this lead is on ──
       const leadState = lead.sequenceStates?.[0];
@@ -248,13 +252,12 @@ async function processSequenceStep(
       // Evaluated when the lead's next step comes due, against the last message sent in this
       // sequence. (Right after sending, nothing can have been opened/replied and no delay has elapsed.)
       let stepIndex = leadStepIndex;
-      const stepIds = sequence.steps.map((s: any) => s.id);
       const lastSent = await prisma.outreachMessage.findFirst({
         where: { leadId: lead.id, stepId: { in: stepIds }, status: { notIn: ['QUEUED', 'SCHEDULED'] } },
         orderBy: { createdAt: 'desc' },
         select: { stepId: true, status: true, sentAt: true, openedAt: true, clickedAt: true, repliedAt: true },
       }).catch(() => null);
-      const sentStep = lastSent ? sequence.steps.find((s: any) => s.id === lastSent.stepId) : undefined;
+      const sentStep = lastSent ? stepsById.get(lastSent.stepId) : undefined;
       if (sentStep) {
         const target = evaluateBranch({
           lastMessage: lastSent,
@@ -311,24 +314,22 @@ async function processSequenceStep(
         continue;
       }
 
+      // Persist enrichment updates in a single DB round-trip (vs up to 3 separate lead.update calls)
+      const leadUpdateData: Record<string, unknown> = {};
       if (enriched.detectedTimezone && !lead.timezone) {
-        await prisma.lead.update({
-          where: { id: lead.id },
-          data: { timezone: enriched.detectedTimezone },
-        }).catch(() => {});
+        leadUpdateData.timezone = enriched.detectedTimezone;
         lead.timezone = enriched.detectedTimezone;
       }
-
       if (enriched.emailValidation) {
-        await prisma.lead.update({
-          where: { id: lead.id },
-          data: { emailStatus: enriched.emailValidation },
-        }).catch(() => {});
+        leadUpdateData.emailStatus = enriched.emailValidation;
       }
       if (enriched.phoneValidation) {
+        leadUpdateData.phoneStatus = enriched.phoneValidation;
+      }
+      if (Object.keys(leadUpdateData).length > 0) {
         await prisma.lead.update({
           where: { id: lead.id },
-          data: { phoneStatus: enriched.phoneValidation },
+          data: leadUpdateData,
         }).catch(() => {});
       }
 

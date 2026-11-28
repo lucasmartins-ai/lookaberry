@@ -35,32 +35,45 @@ const PLATFORMS: Array<[RegExp, string]> = [
 
 const MAX_HTML_CHARS = 500_000;
 
-export function observeHtml(raw: string, url: string): SiteObservation {
+function parseHtmlAndContact(raw: string, url: string): { observation: SiteObservation; contactHref?: string } {
   const html = raw.slice(0, MAX_HTML_CHARS);
   const $ = cheerio.load(html);
-  const links = $('a[href]').map((_, a) => $(a).attr('href') ?? '').get().join(' ');
+  const hrefs = $('a[href]').map((_, a) => $(a).attr('href') ?? '').get();
+  const links = hrefs.join(' ');
+  const contactHref = hrefs.find(h => /contat|contact|fale-conosco/i.test(h));
   const all = `${html} ${links}`;
   const contacts = extractContacts(all);
-  const text = cheerio.load(html)('body').find('script,style,noscript').remove().end().text().replace(/\s+/g, ' ');
+  const title = $('title').first().text().trim().slice(0, 200) || undefined;
+  const description = ($('meta[name="description"]').attr('content') ?? $('meta[property="og:description"]').attr('content'))?.trim().slice(0, 400) || undefined;
+  const mobile_viewport = $('meta[name="viewport"]').length > 0;
+  // Mutate the single parsed DOM in-place after reading head/links (avoids a second cheerio.load).
+  const text = $('body').find('script,style,noscript').remove().end().text().replace(/\s+/g, ' ');
   return {
-    url,
-    observed_at: new Date().toISOString(),
-    title: $('title').first().text().trim().slice(0, 200) || undefined,
-    description: ($('meta[name="description"]').attr('content') ?? $('meta[property="og:description"]').attr('content'))?.trim().slice(0, 400) || undefined,
-    https: url.startsWith('https://'),
-    mobile_viewport: $('meta[name="viewport"]').length > 0,
-    platform: PLATFORMS.find(([re]) => re.test(html))?.[1],
-    whatsapp_link: /wa\.me\/|api\.whatsapp\.com|whatsapp:\/\//i.test(all),
-    online_booking: /calendly|doctoralia|agendor|simplesagenda|booksy|trinks|agendamento online|agende (online|agora|sua)|book (now|online)|marcar consulta/i.test(all),
-    analytics: /googletagmanager|gtag\(|google-analytics|plausible|hotjar|clarity\.ms/i.test(html),
-    meta_pixel: /fbq\(|connect\.facebook\.net/i.test(html),
-    ecommerce: /add[-_ ]to[-_ ]cart|adicionar ao carrinho|carrinho|checkout|ifood\.com/i.test(all),
-    socials: [...new Set((links.match(/https?:\/\/(?:www\.)?(?:instagram|facebook|linkedin|tiktok|youtube)\.com\/[^\s"'?#]+/gi) ?? []).map(s => s.toLowerCase()))].slice(0, 6),
-    emails: contacts.emails,
-    phones: contacts.phones,
-    company_numbers: companyNumbersIn(text),
-    postcode_districts: postcodeDistrictsIn(text),
+    contactHref,
+    observation: {
+      url,
+      observed_at: new Date().toISOString(),
+      title,
+      description,
+      https: url.startsWith('https://'),
+      mobile_viewport,
+      platform: PLATFORMS.find(([re]) => re.test(html))?.[1],
+      whatsapp_link: /wa\.me\/|api\.whatsapp\.com|whatsapp:\/\//i.test(all),
+      online_booking: /calendly|doctoralia|agendor|simplesagenda|booksy|trinks|agendamento online|agende (online|agora|sua)|book (now|online)|marcar consulta/i.test(all),
+      analytics: /googletagmanager|gtag\(|google-analytics|plausible|hotjar|clarity\.ms/i.test(html),
+      meta_pixel: /fbq\(|connect\.facebook\.net/i.test(html),
+      ecommerce: /add[-_ ]to[-_ ]cart|adicionar ao carrinho|carrinho|checkout|ifood\.com/i.test(all),
+      socials: [...new Set((links.match(/https?:\/\/(?:www\.)?(?:instagram|facebook|linkedin|tiktok|youtube)\.com\/[^\s"'?#]+/gi) ?? []).map(s => s.toLowerCase()))].slice(0, 6),
+      emails: contacts.emails,
+      phones: contacts.phones,
+      company_numbers: companyNumbersIn(text),
+      postcode_districts: postcodeDistrictsIn(text),
+    },
   };
+}
+
+export function observeHtml(raw: string, url: string): SiteObservation {
+  return parseHtmlAndContact(raw, url).observation;
 }
 
 /** Fetches the homepage (and a contact page when linked) through the SSRF guard. Null when the site is unreachable. */
@@ -73,9 +86,7 @@ export async function observeSite(domain: string): Promise<SiteObservation | nul
   };
   try {
     const html = await get(base);
-    const home = observeHtml(html, base);
-    const $ = cheerio.load(html);
-    const contactHref = $('a[href]').map((_, a) => $(a).attr('href') ?? '').get().find(h => /contat|contact|fale-conosco/i.test(h));
+    const { observation: home, contactHref } = parseHtmlAndContact(html, base);
     if (contactHref) {
       try {
         const contactUrl = new URL(contactHref, base);

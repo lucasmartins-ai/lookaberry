@@ -96,21 +96,21 @@ Personas: ${analysis.target_personas.map(p => `${p.title} (${p.seniority}): ${p.
 
     const icpId = createdProfile.id;
 
-    // 5. Store 1536-dim vector embedding in pgvector column
-    await setIcpProfileEmbedding(icpId, embedding, embeddingModel);
-
-    // 6. Persist ICP Personas
-    if (analysis.target_personas.length > 0) {
-      await prisma.icpPersona.createMany({
-        data: analysis.target_personas.map(p => ({
-          icpId,
-          jobTitles: [p.title],
-          seniorityLevels: [p.seniority],
-          responsibilities: p.responsibilities || p.core_pain,
-          priorityScore: p.priority_score ?? 10,
-        })),
-      });
-    }
+    // 5-6. Store 1536-dim vector embedding and persist ICP Personas concurrently
+    await Promise.all([
+      setIcpProfileEmbedding(icpId, embedding, embeddingModel),
+      analysis.target_personas.length > 0
+        ? prisma.icpPersona.createMany({
+            data: analysis.target_personas.map(p => ({
+              icpId,
+              jobTitles: [p.title],
+              seniorityLevels: [p.seniority],
+              responsibilities: p.responsibilities || p.core_pain,
+              priorityScore: p.priority_score ?? 10,
+            })),
+          })
+        : Promise.resolve(),
+    ]);
 
     // 7. Format output matching Tool 1 specification in MCP_TOOLS.md
     return {

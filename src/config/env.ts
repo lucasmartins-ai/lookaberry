@@ -31,6 +31,7 @@ const envSchema = z.object({
   EMBEDDINGS_MODEL: z.string().optional().default(''),
   EMBEDDINGS_API_KEY: z.string().optional().default(''),
   LOOKACRAWLER_URL: z.string().optional().default(''),
+  LOOKACRAWLER_EXTRACT_BIN: z.string().optional().default(''),
   JINA_API_KEY: z.string().optional().default(''),
   FIRECRAWL_API_KEY: z.string().optional().default(''),
   APOLLO_API_KEY: z.string().optional().default(''),

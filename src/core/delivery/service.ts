@@ -180,9 +180,11 @@ const BLOCKED_STATUSES = new Set(['UNSUBSCRIBED', 'BOUNCED', 'REPLIED_NEGATIVE']
 export async function buildLeadDelivery(input: DeliveryInput, deps: DeliveryDependencies = {}): Promise<DeliveryResult> {
   const d = { ...prismaDeps, ...deps };
   const limit = input.limit ?? 10;
-  const props = await d.loadValueProps(input.icp_id);
   // Over-fetch: the gate is expected to drop a share of the ranked leads.
-  const ranked = await d.rank({ icp_id: input.icp_id, limit: Math.min(100, limit * 3), min_score: input.min_score ?? 50, status_filter: input.status_filter ?? 'READY' });
+  const [props, ranked] = await Promise.all([
+    d.loadValueProps(input.icp_id),
+    d.rank({ icp_id: input.icp_id, limit: Math.min(100, limit * 3), min_score: input.min_score ?? 50, status_filter: input.status_filter ?? 'READY' }),
+  ]);
   const byId = new Map((await d.loadCandidates(ranked.map(r => r.lead_id))).map(c => [c.id, c]));
   const sites = new Map<string, Promise<SiteObservation | null>>();
   const pecrByCompany = new Map<string, Promise<PecrCheck>>();
@@ -197,9 +199,14 @@ export async function buildLeadDelivery(input: DeliveryInput, deps: DeliveryDepe
     if (lead.status && BLOCKED_STATUSES.has(lead.status)) { reject([`status ${lead.status}`]); continue; }
 
     if (input.observe_sites !== false && !sites.has(lead.company.domain)) sites.set(lead.company.domain, d.observeSite(lead.company.domain));
-    const site = input.observe_sites === false ? null : await sites.get(lead.company.domain)!;
 
-    // UK PECR: cold messages only to a live Ltd/LLP confirmed on Companies House; checked before any other paid check.
+    // Run independent free I/O checks (site observation + suppression lookup) concurrently before paid/PECR checks
+    const [site, suppressed] = await Promise.all([
+      input.observe_sites === false ? Promise.resolve(null) : sites.get(lead.company.domain)!,
+      d.isSuppressed(lead),
+    ]);
+
+    // UK PECR: cold messages only to a live Ltd/LLP confirmed on Companies House; checked before any paid email check.
     let pecr: PecrCheck | undefined;
     if (isUkLead(lead, site?.postcode_districts)) {
       if (!pecrByCompany.has(lead.company.id)) pecrByCompany.set(lead.company.id, d.checkUkCompany({
@@ -211,6 +218,8 @@ export async function buildLeadDelivery(input: DeliveryInput, deps: DeliveryDepe
       if (pecr.status !== 'CORPORATE') { reject([pecr.reason], pecr); continue; }
     }
 
+    const emailStatusNow = lead.email ? await d.verifyEmail(lead.email).catch(() => null) : null;
+
     const facts: Fact[] = [
       ...lead.signals.map(s => ({ ref: `signal:${s.id}`, kind: 'SIGNAL' as const, label: s.title, detail: s.summary, source_url: s.sourceUrl ?? undefined, observed_at: s.observedAt.toISOString() })),
       ...lead.evidence.map(e => ({ ref: `evidence:${e.id}`, kind: 'EVIDENCE' as const, label: e.evidenceType, detail: JSON.stringify(e.data).slice(0, 400), source_url: e.sourceUrl ?? undefined, observed_at: e.observedAt.toISOString() })),
@@ -220,11 +229,11 @@ export async function buildLeadDelivery(input: DeliveryInput, deps: DeliveryDepe
     const gate = assessLead({
       lead,
       company: lead.company,
-      emailStatusNow: lead.email ? await d.verifyEmail(lead.email).catch(() => null) : null,
+      emailStatusNow,
       site: site ? { emails: site.emails, phones: site.phones } : null,
       identities: lead.identities,
       groundedFacts: facts.filter(f => f.ref !== 'site:platform').length,
-      suppressed: await d.isSuppressed(lead),
+      suppressed,
     });
     if (gate.verdict === 'REJECT') { reject(gate.reasons); continue; }
 

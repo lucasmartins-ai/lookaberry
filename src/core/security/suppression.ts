@@ -74,43 +74,57 @@ export async function isSuppressed(
   phone?: string | null,
 ): Promise<boolean> {
   const checks: Array<{ suppressionType: SuppressionType; value: string }> = [];
+  const seen = new Set<string>();
+  const addCheck = (suppressionType: SuppressionType, value: string) => {
+    const key = `${suppressionType}:${value}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      checks.push({ suppressionType, value });
+    }
+  };
 
   if (email?.trim()) {
-    checks.push({ suppressionType: 'EMAIL' as SuppressionType, value: email.trim().toLowerCase() });
+    const normalizedEmail = email.trim().toLowerCase();
+    addCheck('EMAIL', normalizedEmail);
     // Also check domain from email
-    const emailDomain = email.split('@')[1]?.toLowerCase();
+    const emailDomain = normalizedEmail.split('@')[1];
     if (emailDomain) {
-      checks.push({ suppressionType: 'DOMAIN' as SuppressionType, value: emailDomain });
+      addCheck('DOMAIN', emailDomain);
     }
   }
   if (domain?.trim()) {
-    checks.push({ suppressionType: 'DOMAIN' as SuppressionType, value: domain.trim().toLowerCase() });
+    addCheck('DOMAIN', domain.trim().toLowerCase());
   }
   if (linkedinUrl?.trim()) {
-    checks.push({ suppressionType: 'LINKEDIN_URL' as SuppressionType, value: linkedinUrl.trim().toLowerCase() });
+    addCheck('LINKEDIN_URL', linkedinUrl.trim().toLowerCase());
   }
   const normalizedPhone = normalizePhone(phone);
   if (normalizedPhone) {
-    checks.push({ suppressionType: 'PHONE' as SuppressionType, value: normalizedPhone });
+    addCheck('PHONE', normalizedPhone);
   }
 
-  for (const check of checks) {
-    try {
-      const found = await store.globalSuppressionList.findUnique({
-        where: {
-          suppressionType_value: {
-            suppressionType: check.suppressionType,
-            value: check.value,
+  if (checks.length === 0) return false;
+
+  const matches = await Promise.all(
+    checks.map(async (check) => {
+      try {
+        const found = await store.globalSuppressionList.findUnique({
+          where: {
+            suppressionType_value: {
+              suppressionType: check.suppressionType,
+              value: check.value,
+            },
           },
-        },
-      });
-      if (found) return true;
-    } catch {
-      // DB unavailable — fail open (don't suppress)
-    }
-  }
+        });
+        return Boolean(found);
+      } catch {
+        // DB unavailable — fail open (don't suppress)
+        return false;
+      }
+    }),
+  );
 
-  return false;
+  return matches.some(Boolean);
 }
 
 /**
@@ -250,77 +264,71 @@ export async function unsubscribeLead(
     linkedinSuppressed: false,
   };
 
-  // 1. Add email to suppression
-  if (lead.email?.trim()) {
-    const emailResult = await addToSuppressionList(store, {
-      suppressionType: 'EMAIL' as SuppressionType,
-      value: lead.email.trim(),
-      reason: `Automatic opt-out: lead ${lead.firstName} ${lead.lastName ?? ''}`.trim(),
-      leadId,
-      isAutomatic: true,
-    });
-    result.emailSuppressed = !emailResult.alreadyExisted;
-  }
-
-  // 2. Add domain to suppression
+  // 1-3b. Add email, domain, LinkedIn URL, and phone suppressions concurrently
   const domain = lead.email?.split('@')[1]?.toLowerCase() ?? lead.company?.domain?.toLowerCase();
-  if (options.includeDomain !== false && domain?.trim()) {
-    const domainResult = await addToSuppressionList(store, {
-      suppressionType: 'DOMAIN' as SuppressionType,
-      value: domain.trim(),
-      reason: `Automatic domain opt-out from lead ${leadId}`,
-      leadId,
-      isAutomatic: true,
-    });
-    result.domainSuppressed = !domainResult.alreadyExisted;
-  }
+  const [emailResult, domainResult, linkedinResult] = await Promise.all([
+    lead.email?.trim()
+      ? addToSuppressionList(store, {
+          suppressionType: 'EMAIL' as SuppressionType,
+          value: lead.email.trim(),
+          reason: `Automatic opt-out: lead ${lead.firstName} ${lead.lastName ?? ''}`.trim(),
+          leadId,
+          isAutomatic: true,
+        })
+      : Promise.resolve(null),
+    options.includeDomain !== false && domain?.trim()
+      ? addToSuppressionList(store, {
+          suppressionType: 'DOMAIN' as SuppressionType,
+          value: domain.trim(),
+          reason: `Automatic domain opt-out from lead ${leadId}`,
+          leadId,
+          isAutomatic: true,
+        })
+      : Promise.resolve(null),
+    lead.linkedinUrl?.trim()
+      ? addToSuppressionList(store, {
+          suppressionType: 'LINKEDIN_URL' as SuppressionType,
+          value: lead.linkedinUrl.trim(),
+          reason: `Automatic LinkedIn opt-out from lead ${leadId}`,
+          leadId,
+          isAutomatic: true,
+        })
+      : Promise.resolve(null),
+    normalizePhone(lead.phone)
+      ? addToSuppressionList(store, {
+          suppressionType: 'PHONE' as SuppressionType,
+          value: lead.phone!,
+          reason: `Automatic phone opt-out from lead ${leadId}`,
+          leadId,
+          isAutomatic: true,
+        })
+      : Promise.resolve(null),
+  ]);
 
-  // 3. Add LinkedIn URL to suppression
-  if (lead.linkedinUrl?.trim()) {
-    const linkedinResult = await addToSuppressionList(store, {
-      suppressionType: 'LINKEDIN_URL' as SuppressionType,
-      value: lead.linkedinUrl.trim(),
-      reason: `Automatic LinkedIn opt-out from lead ${leadId}`,
-      leadId,
-      isAutomatic: true,
-    });
-    result.linkedinSuppressed = !linkedinResult.alreadyExisted;
-  }
-
-  // 3b. Phone (WhatsApp) — person-level, always included
-  if (normalizePhone(lead.phone)) {
-    await addToSuppressionList(store, {
-      suppressionType: 'PHONE' as SuppressionType,
-      value: lead.phone!,
-      reason: `Automatic phone opt-out from lead ${leadId}`,
-      leadId,
-      isAutomatic: true,
-    });
-  }
-
+  if (emailResult) result.emailSuppressed = !emailResult.alreadyExisted;
+  if (domainResult) result.domainSuppressed = !domainResult.alreadyExisted;
+  if (linkedinResult) result.linkedinSuppressed = !linkedinResult.alreadyExisted;
   result.suppressionAdded = result.emailSuppressed || result.domainSuppressed || result.linkedinSuppressed;
 
-  // 4. Mark lead as UNSUBSCRIBED
-  await store.lead.update({
-    where: { id: leadId },
-    data: { status: 'UNSUBSCRIBED' },
-  });
-
-  // 5. Cancel all active lead sequence states
-  const sequenceUpdate = await store.leadSequenceState.updateMany({
-    where: { leadId, status: 'ACTIVE' },
-    data: { status: 'CANCELLED' },
-  });
+  // 4-6. Mark lead as UNSUBSCRIBED, cancel active sequence states, and cancel queued/scheduled messages concurrently
+  const [, sequenceUpdate, messageUpdate] = await Promise.all([
+    store.lead.update({
+      where: { id: leadId },
+      data: { status: 'UNSUBSCRIBED' },
+    }),
+    store.leadSequenceState.updateMany({
+      where: { leadId, status: 'ACTIVE' },
+      data: { status: 'CANCELLED' },
+    }),
+    store.outreachMessage.updateMany({
+      where: {
+        leadId,
+        status: { in: ['QUEUED', 'SCHEDULED'] },
+      },
+      data: { status: 'FAILED', errorReason: 'Lead unsubscribed' },
+    }),
+  ]);
   result.sequencesCancelled = sequenceUpdate.count;
-
-  // 6. Cancel all QUEUED and SCHEDULED messages for this lead
-  const messageUpdate = await store.outreachMessage.updateMany({
-    where: {
-      leadId,
-      status: { in: ['QUEUED', 'SCHEDULED'] },
-    },
-    data: { status: 'FAILED', errorReason: 'Lead unsubscribed' },
-  });
   result.messagesCancelled = messageUpdate.count;
 
   // 7. Audit trail
