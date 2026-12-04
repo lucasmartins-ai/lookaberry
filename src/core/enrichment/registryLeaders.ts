@@ -101,8 +101,10 @@ const run = promisify(execFile);
 export function cliRegistryLeadersRunner(cli: string = config.LOOKACRAWLER_CLI): RegistryLeadersRunner {
   const [bin, ...prefix] = cli.trim().split(/\s+/);
   return async query => {
-    // a name starting with "-" would be read as a flag
-    const args = [...prefix, 'leaders', query.name.replace(/^-+/, '').trim()];
+    // a name starting with "-", even behind spaces or spaced dashes, would be read as a flag
+    const name = query.name.replace(/^[\s-]+/, '').trim();
+    if (!name) throw new Error('lookacrawler leaders: empty company name');
+    const args = [...prefix, 'leaders', name];
     if (query.country) args.push('--country', query.country);
     if (query.site) args.push('--site', query.site);
     let stdout: string;

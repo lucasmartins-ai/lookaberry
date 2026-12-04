@@ -5,6 +5,23 @@ import { config } from '../../config/env.js';
 import { checkEmail, checkPhone } from '../verification/contactCheck.js';
 import type { WaterfallEnrichLeadInput, WaterfallEnrichLeadOutput } from '../../mcp/schemas/enrichment.js';
 import { cliRegistryLeadersRunner, needsPerson, pickRegistryPerson, registryCountry, type RegistryLeadersRunner, type RegistryPerson } from './registryLeaders.js';
+import { assertPublicUrl } from '../security/ssrf.js';
+
+/**
+ * The lead's site for the register lookup, or undefined when it is missing or points anywhere non-public.
+ * lookacrawler checks the address again before fetching, unless LOOKACRAWLER_ALLOW_LOCAL is set.
+ */
+async function publicSite(domain?: string): Promise<string | undefined> {
+  const raw = domain?.trim();
+  if (!raw) return undefined;
+  const url = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  try {
+    await assertPublicUrl(url);
+    return url;
+  } catch {
+    return undefined;
+  }
+}
 
 export type EmailStatus = 'VERIFIED' | 'RISKY' | 'INVALID' | 'NOT_FOUND';
 
@@ -165,7 +182,7 @@ export class WaterfallEnrichmentService {
     if (!this.registryLeaders || !lead.companyName || !needsPerson(lead, lead.companyName)) return;
     const country = registryCountry(lead.companyCountry);
     if (country === 'other') return;
-    const site = lead.companyDomain ? (/^https?:\/\//i.test(lead.companyDomain) ? lead.companyDomain : `https://${lead.companyDomain}`) : undefined;
+    const site = await publicSite(lead.companyDomain);
     try {
       const result = await this.registryLeaders({ name: lead.companyName, country, site });
       const person = pickRegistryPerson(result);

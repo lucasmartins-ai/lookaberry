@@ -5,6 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cliRegistryLeadersRunner, namesRealPerson, needsPerson, pickRegistryPerson, registryCountry, type RegistryLeadersResult } from '../../src/core/enrichment/registryLeaders.js';
 
+// no DNS in unit tests: every site counts as public unless a test says otherwise
+const ssrf = vi.hoisted(() => ({ assertPublicUrl: vi.fn(async (raw: string) => new URL(raw)) }));
+vi.mock('../../src/core/security/ssrf.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../src/core/security/ssrf.js')>()),
+  assertPublicUrl: ssrf.assertPublicUrl,
+}));
+
 const CH = 'https://find-and-update.company-information.service.gov.uk/company/01234567/officers';
 
 function record(over: Partial<RegistryLeadersResult> = {}): RegistryLeadersResult {
@@ -126,6 +133,15 @@ describe('Waterfall with the register step', () => {
     expect(registryLeaders).not.toHaveBeenCalled();
   });
 
+  it('drops a site that points at a non-public address and still asks by name', async () => {
+    ssrf.assertPublicUrl.mockRejectedValueOnce(new Error('Blocked non-public address'));
+    const registryLeaders = vi.fn().mockResolvedValue(record());
+    await service({ registryLeaders, getLead: vi.fn().mockResolvedValue({ ...placeholderLead, companyDomain: '169.254.169.254' }) }).enrichLead({ lead_id: 'lead-1' });
+
+    expect(ssrf.assertPublicUrl).toHaveBeenCalledWith('https://169.254.169.254');
+    expect(registryLeaders).toHaveBeenCalledWith({ name: 'Acme Widgets', country: 'UK', site: undefined });
+  });
+
   it('is off unless enabled', async () => {
     const saveResult = vi.fn();
     await service({ saveResult }).enrichLead({ lead_id: 'lead-1' });
@@ -156,6 +172,14 @@ describe('lookacrawler CLI runner', () => {
   it('passes the query as separate arguments, never through a shell', async () => {
     const out = await fake(0)({ name: '--site=evil; rm -rf ~', country: 'UK', site: 'https://acme.co.uk' }) as RegistryLeadersResult & { args: string[] };
     expect(out.args).toEqual(['leaders', 'site=evil; rm -rf ~', '--country', 'UK', '--site', 'https://acme.co.uk']);
+  });
+
+  it('never lets a name become a flag, even behind spaces or spaced dashes', async () => {
+    const spaced = await fake(0)({ name: '  --site=http://169.254.169.254/' }) as RegistryLeadersResult & { args: string[] };
+    expect(spaced.args).toEqual(['leaders', 'site=http://169.254.169.254/']);
+    const dashes = await fake(0)({ name: '- -country=BR Acme' }) as RegistryLeadersResult & { args: string[] };
+    expect(dashes.args).toEqual(['leaders', 'country=BR Acme']);
+    await expect(fake(0)({ name: ' -- ' })).rejects.toThrow('empty company name');
   });
 
   it('reads the result of exit 2 and refuses a result from any other failure', async () => {
