@@ -4,6 +4,7 @@ import { prisma } from '../../db/client.js';
 import { config } from '../../config/env.js';
 import { checkEmail, checkPhone } from '../verification/contactCheck.js';
 import type { WaterfallEnrichLeadInput, WaterfallEnrichLeadOutput } from '../../mcp/schemas/enrichment.js';
+import { cliRegistryLeadersRunner, needsPerson, pickRegistryPerson, registryCountry, type RegistryLeadersRunner, type RegistryPerson } from './registryLeaders.js';
 
 export type EmailStatus = 'VERIFIED' | 'RISKY' | 'INVALID' | 'NOT_FOUND';
 
@@ -18,6 +19,8 @@ export interface EnrichmentLead {
   fullName?: string;
   title?: string;
   companyDomain?: string;
+  companyName?: string;
+  companyCountry?: string | null;
 }
 
 export interface ProviderResult {
@@ -42,6 +45,7 @@ interface EnrichmentRepository {
   findCachedLead(id: string): Promise<{ email: string; emailStatus: EmailStatus; linkedinUrl?: string | null; phone?: string | null; provider: string } | null>;
   saveResult(input: { leadId: string; companyId?: string; provider: string; costCredits: number; status: string; responsePayload?: unknown }): Promise<void>;
   updateLead(id: string, result: { email?: string; emailStatus: EmailStatus; linkedinUrl?: string; phone?: string }): Promise<void>;
+  updateLeadPerson(id: string, person: Omit<RegistryPerson, 'sourceUrl'>): Promise<void>;
 }
 
 const mxVerifier: EmailVerifier = {
@@ -101,7 +105,7 @@ export const defaultVerifier: EmailVerifier = config.ZEROBOUNCE_API_KEY ? {
 const prismaRepository: EnrichmentRepository = {
   async getLead(id) {
     const lead = await prisma.lead.findUnique({ include: { company: true }, where: { id } });
-    return lead ? { ...lead, companyDomain: lead.company.domain } : null;
+    return lead ? { ...lead, companyDomain: lead.company.domain, companyName: lead.company.name, companyCountry: lead.company.country } : null;
   },
   async findCachedLead(id) {
     const lead = await prisma.lead.findUnique({ where: { id }, select: { email: true, emailStatus: true, linkedinUrl: true, phone: true } });
@@ -114,6 +118,9 @@ const prismaRepository: EnrichmentRepository = {
   async updateLead(id, result) {
     await prisma.lead.update({ where: { id }, data: { email: result.email, emailStatus: result.emailStatus, linkedinUrl: result.linkedinUrl, phone: result.phone, status: result.emailStatus === 'VERIFIED' ? 'READY' : undefined } });
   },
+  async updateLeadPerson(id, person) {
+    await prisma.lead.update({ where: { id }, data: { firstName: person.firstName, lastName: person.lastName, fullName: person.fullName, title: person.title } });
+  },
 };
 
 export interface WaterfallDependencies {
@@ -121,14 +128,18 @@ export interface WaterfallDependencies {
   findCachedLead?: EnrichmentRepository['findCachedLead'];
   saveResult?: EnrichmentRepository['saveResult'];
   updateLead?: EnrichmentRepository['updateLead'];
+  updateLeadPerson?: EnrichmentRepository['updateLeadPerson'];
   providers?: EnrichmentProvider[];
   verifier?: EmailVerifier;
+  /** Register lookup before the providers. Omit to follow REGISTRY_LEADERS_ENABLED; null turns it off. */
+  registryLeaders?: RegistryLeadersRunner | null;
 }
 
 export class WaterfallEnrichmentService {
   private readonly repository: EnrichmentRepository;
   private readonly providers: EnrichmentProvider[];
   private readonly verifier: EmailVerifier;
+  private readonly registryLeaders: RegistryLeadersRunner | null;
 
   constructor(dependencies: WaterfallDependencies = {}) {
     this.repository = {
@@ -136,9 +147,56 @@ export class WaterfallEnrichmentService {
       findCachedLead: dependencies.findCachedLead ?? prismaRepository.findCachedLead,
       saveResult: dependencies.saveResult ?? prismaRepository.saveResult,
       updateLead: dependencies.updateLead ?? prismaRepository.updateLead,
+      updateLeadPerson: dependencies.updateLeadPerson ?? prismaRepository.updateLeadPerson,
     };
     this.providers = dependencies.providers ?? [config.APOLLO_API_KEY ? apolloProvider : unavailableProvider('APOLLO'), config.DROPCONTACT_API_KEY ? dropcontactProvider : unavailableProvider('DROPCONTACT')];
     this.verifier = dependencies.verifier ?? defaultVerifier;
+    this.registryLeaders = dependencies.registryLeaders !== undefined
+      ? dependencies.registryLeaders
+      : config.REGISTRY_LEADERS_ENABLED ? cliRegistryLeadersRunner() : null;
+  }
+
+  /**
+   * When the lead names no real person, ask the official register who runs the company. Only a confirmed
+   * record writes the name (and the paid providers then search for that person); every outcome is logged
+   * with its source, and a failure never stops the waterfall.
+   */
+  private async resolvePersonFromRegistry(lead: EnrichmentLead): Promise<void> {
+    if (!this.registryLeaders || !lead.companyName || !needsPerson(lead, lead.companyName)) return;
+    const country = registryCountry(lead.companyCountry);
+    if (country === 'other') return;
+    const site = lead.companyDomain ? (/^https?:\/\//i.test(lead.companyDomain) ? lead.companyDomain : `https://${lead.companyDomain}`) : undefined;
+    try {
+      const result = await this.registryLeaders({ name: lead.companyName, country, site });
+      const person = pickRegistryPerson(result);
+      await this.repository.saveResult({
+        leadId: lead.id,
+        provider: 'REGISTRY_LEADERS',
+        costCredits: 0,
+        status: person ? 'FOUND' : result.status === 'ok' ? 'UNCONFIRMED' : result.status.toUpperCase().slice(0, 50),
+        responsePayload: {
+          status: result.status,
+          match: result.match,
+          confirmed: result.confirmed,
+          company: result.company && { name: result.company.name, number: result.company.number, source_url: result.company.source_url },
+          person: person ?? undefined,
+          // what the lead held before, so a wrong register match can be undone from the log
+          previous: person ? { firstName: lead.firstName, lastName: lead.lastName, fullName: lead.fullName, title: lead.title } : undefined,
+          warnings: result.warnings.slice(0, 5),
+        },
+      });
+      if (!person) return;
+      const { sourceUrl: _sourceUrl, ...fields } = person;
+      await this.repository.updateLeadPerson(lead.id, fields);
+      Object.assign(lead, fields);
+    } catch (error) {
+      // the register step is optional: not even a failed audit write may keep the providers from running
+      try {
+        await this.repository.saveResult({ leadId: lead.id, provider: 'REGISTRY_LEADERS', costCredits: 0, status: 'FAILED', responsePayload: { error: error instanceof Error ? error.message.slice(0, 500) : String(error) } });
+      } catch {
+        /* audit write failed too: carry on to the providers */
+      }
+    }
   }
 
   async enrichLead(input: WaterfallEnrichLeadInput): Promise<WaterfallEnrichLeadOutput> {
@@ -151,6 +209,8 @@ export class WaterfallEnrichmentService {
         return { lead_id: input.lead_id, email: cached.email, email_status: cached.emailStatus, linkedin_url: cached.linkedinUrl ?? undefined, phone: cached.phone ?? undefined, provider_used: cached.provider, credits_consumed: 0 };
       }
     }
+
+    await this.resolvePersonFromRegistry(lead);
 
     let credits = 0;
     for (const provider of this.providers) {

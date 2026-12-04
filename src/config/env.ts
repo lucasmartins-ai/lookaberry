@@ -32,6 +32,9 @@ const envSchema = z.object({
   EMBEDDINGS_API_KEY: z.string().optional().default(''),
   LOOKACRAWLER_URL: z.string().optional().default(''),
   LOOKACRAWLER_EXTRACT_BIN: z.string().optional().default(''),
+  // `lookacrawler leaders` (official register) before the paid providers, when a lead names no person. Off by default.
+  LOOKACRAWLER_CLI: z.string().optional().default('lookacrawler'),
+  REGISTRY_LEADERS_ENABLED: envBool(false),
   JINA_API_KEY: z.string().optional().default(''),
   FIRECRAWL_API_KEY: z.string().optional().default(''),
   APOLLO_API_KEY: z.string().optional().default(''),
