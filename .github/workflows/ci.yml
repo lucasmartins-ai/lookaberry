@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+# A new push to a PR cancels that PR's older run. Pushes to main get a group per run, so none is cancelled.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,4 +20,4 @@ jobs:
       - run: npx prisma generate
       - run: npx tsc --noEmit
       # Integration tests need Postgres + Redis; unit tests run without infrastructure.
-      - run: npx vitest run tests/unit
+      - run: npm run test:unit
