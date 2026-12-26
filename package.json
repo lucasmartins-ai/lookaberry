@@ -17,6 +17,7 @@
     "db:generate": "prisma generate",
     "db:seed": "tsx prisma/seed.ts",
     "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
     "test:watch": "vitest",
     "test:smoke": "tsx tests/mcp-client-smoke.ts",
     "test:beta": "tsx tests/beta-test-account.ts"
