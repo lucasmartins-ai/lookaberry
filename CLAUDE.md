@@ -2,7 +2,7 @@
 
 ## Waiting and writing files
 
-Measured from this repo's Claude Code session transcripts (no sessions ran here in the week to 2026-12-25, so the numbers below are all-time).
+Counted from this repo's Claude Code session transcripts (one source, not repeated measurements) (no sessions ran here in the week to 2026-12-25, so the numbers below are all-time).
 
 - Never `sleep N` in the foreground to poll a log, a process or a subagent. Start a job longer than about a
   minute (a build, a test suite, a render, a deploy check) with the Bash tool's `run_in_background` and keep
